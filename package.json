@@ -1,0 +1,11 @@
+{
+  "name": "underroot",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w @underroot/server && npm run build -w underroot-vscode",
+    "check": "npm run check -w @underroot/server && npm run check -w underroot-vscode"
+  }
+}

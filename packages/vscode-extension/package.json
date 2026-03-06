@@ -1,0 +1,71 @@
+{
+  "name": "underroot-vscode",
+  "displayName": "Underroot",
+  "version": "0.1.0",
+  "publisher": "underroot",
+  "private": true,
+  "engines": {
+    "vscode": "^1.97.0"
+  },
+  "categories": ["Other"],
+  "activationEvents": [
+    "onCommand:underroot.initializeProject",
+    "onCommand:underroot.connect",
+    "onCommand:underroot.disconnect",
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "underroot.initializeProject",
+        "title": "Underroot: Initialize Project"
+      },
+      {
+        "command": "underroot.connect",
+        "title": "Underroot: Connect to Session"
+      },
+      {
+        "command": "underroot.disconnect",
+        "title": "Underroot: Disconnect"
+      }
+    ],
+    "configuration": {
+      "title": "Underroot",
+      "properties": {
+        "underroot.serverUrl": {
+          "type": "string",
+          "default": "ws://localhost:3000/collab",
+          "description": "Collaboration server WebSocket URL"
+        },
+        "underroot.binarySyncUrl": {
+          "type": "string",
+          "default": "http://localhost:3000",
+          "description": "Base URL for binary sync API"
+        },
+        "underroot.binaryGlobs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": ["**/*.png", "**/*.jpg", "**/*.jpeg", "**/*.pdf", "**/*.zip"],
+          "description": "Glob patterns treated as versioned binary assets"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "yjs": "^13.6.24",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "@types/vscode": "^1.97.0",
+    "@types/ws": "^8.5.14",
+    "typescript": "^5.8.2"
+  }
+}

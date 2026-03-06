@@ -1,0 +1,653 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+import * as vscode from 'vscode';
+import WebSocket from 'ws';
+import * as Y from 'yjs';
+
+type AssetVersion = {
+  version: number;
+  sha256: string;
+  size: number;
+  storedAt: string;
+  blobPath: string;
+};
+
+type AssetManifest = Record<string, AssetVersion>;
+
+type UnderrootConfig = {
+  projectId: string;
+  serverUrl?: string;
+  binarySyncUrl?: string;
+  textGlobs?: string[];
+  binaryGlobs?: string[];
+  excludeGlobs?: string[];
+};
+
+type ServerMessage =
+  | { type: 'snapshot'; projectId: string; filePath: string; update: string }
+  | { type: 'update'; projectId: string; filePath: string; update: string }
+  | { type: 'presence'; projectId: string; clients: Array<{ clientId: string; name: string; filePath?: string }> }
+  | { type: 'asset-manifest'; projectId: string; manifest: AssetManifest }
+  | { type: 'doc-list'; projectId: string; files: string[] }
+  | { type: 'error'; message: string };
+
+type ClientMessage =
+  | { type: 'join'; projectId: string; clientId: string; name: string }
+  | { type: 'open'; projectId: string; filePath: string }
+  | { type: 'update'; projectId: string; filePath: string; update: string }
+  | { type: 'presence'; projectId: string; clientId: string; name: string; filePath?: string };
+
+const REMOTE_ORIGIN = Symbol('underroot-remote');
+const UNDERROOT_CONFIG = 'underroot.json';
+const DEFAULT_TEXT_GLOBS = ['**/*.tex', '**/*.bib', '**/*.sty', '**/*.cls', '**/*.csv'];
+const DEFAULT_BINARY_GLOBS = ['**/*.png', '**/*.jpg', '**/*.jpeg', '**/*.pdf', '**/*.zip'];
+const DEFAULT_EXCLUDE_GLOBS = ['**/.git/**', '**/node_modules/**', '**/.DS_Store'];
+
+class SharedTextDocument {
+  private readonly ydoc = new Y.Doc();
+  private readonly ytext = this.ydoc.getText('content');
+  private suppressLocalChanges = false;
+  private initialized = false;
+
+  constructor(
+    private readonly connection: UnderrootConnection,
+    readonly document: vscode.TextDocument,
+  ) {
+    this.ytext.observe(async () => {
+      if (this.suppressLocalChanges) {
+        return;
+      }
+
+      const content = this.ytext.toString();
+      if (content === this.document.getText()) {
+        return;
+      }
+
+      this.suppressLocalChanges = true;
+      try {
+        const edit = new vscode.WorkspaceEdit();
+        edit.replace(
+          this.document.uri,
+          new vscode.Range(this.document.positionAt(0), this.document.positionAt(this.document.getText().length)),
+          content,
+        );
+        await vscode.workspace.applyEdit(edit);
+        await this.document.save();
+      } finally {
+        this.suppressLocalChanges = false;
+      }
+    });
+
+    this.ydoc.on('update', (update: Uint8Array, origin: unknown) => {
+      if (origin === REMOTE_ORIGIN) {
+        return;
+      }
+      this.connection.send({
+        type: 'update',
+        projectId: this.connection.projectId,
+        filePath: this.relativePath,
+        update: Buffer.from(update).toString('base64'),
+      });
+    });
+  }
+
+  get relativePath(): string {
+    return this.connection.relativePathForUri(this.document.uri);
+  }
+
+  open(): void {
+    this.connection.send({
+      type: 'open',
+      projectId: this.connection.projectId,
+      filePath: this.relativePath,
+    });
+  }
+
+  applySnapshot(update: Uint8Array): void {
+    Y.applyUpdate(this.ydoc, update, REMOTE_ORIGIN);
+    if (!this.initialized && this.ytext.length === 0 && this.document.getText().length > 0) {
+      this.ydoc.transact(() => {
+        this.ytext.insert(0, this.document.getText());
+      }, this);
+    }
+    this.initialized = true;
+  }
+
+  applyRemoteUpdate(update: Uint8Array): void {
+    Y.applyUpdate(this.ydoc, update, REMOTE_ORIGIN);
+  }
+
+  applyLocalChange(event: vscode.TextDocumentChangeEvent): void {
+    if (this.suppressLocalChanges) {
+      return;
+    }
+    this.ydoc.transact(() => {
+      for (const change of [...event.contentChanges].reverse()) {
+        const start = this.document.offsetAt(change.range.start);
+        const end = this.document.offsetAt(change.range.end);
+        if (end > start) {
+          this.ytext.delete(start, end - start);
+        }
+        if (change.text) {
+          this.ytext.insert(start, change.text);
+        }
+      }
+    }, this);
+  }
+}
+
+class UnderrootConnection implements vscode.Disposable {
+  readonly clientId = crypto.randomUUID();
+  readonly clientName = process.env.USER ?? process.env.USERNAME ?? 'anonymous';
+  readonly projectId: string;
+
+  private socket: WebSocket | undefined;
+  private readonly docs = new Map<string, SharedTextDocument>();
+  private readonly disposables: vscode.Disposable[] = [];
+  private readonly output = vscode.window.createOutputChannel('Underroot');
+  private readonly presence = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 10);
+  private binaryManifest: AssetManifest = {};
+  private remoteDocFiles = new Set<string>();
+  private readonly binaryWatchers: vscode.FileSystemWatcher[] = [];
+  private readonly textWatchers: vscode.FileSystemWatcher[] = [];
+
+  constructor(
+    readonly context: vscode.ExtensionContext,
+    readonly workspaceFolder: vscode.WorkspaceFolder,
+    readonly config: UnderrootConfig,
+  ) {
+    this.projectId = config.projectId;
+    this.presence.text = 'Underroot: offline';
+    this.presence.show();
+    this.disposables.push(this.output, this.presence);
+    this.disposables.push(vscode.workspace.onDidChangeTextDocument((event) => this.onDidChangeTextDocument(event)));
+    this.disposables.push(vscode.window.onDidChangeActiveTextEditor((editor) => this.updatePresence(editor?.document)));
+  }
+
+  async connect(): Promise<void> {
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+      return;
+    }
+
+    this.socket = new WebSocket(this.serverUrl);
+
+    this.socket.on('open', async () => {
+      this.log(`connected to ${this.serverUrl}`);
+      this.send({
+        type: 'join',
+        projectId: this.projectId,
+        clientId: this.clientId,
+        name: this.clientName,
+      });
+      this.presence.text = `Underroot: ${this.projectId}`;
+      await this.setupTextWatchers();
+      await this.setupBinaryWatchers();
+      await this.seedLocalTextDocuments();
+      await this.syncBinaryAssets();
+      this.updatePresence(vscode.window.activeTextEditor?.document);
+    });
+
+    this.socket.on('message', async (raw) => {
+      try {
+        const message = JSON.parse(String(raw)) as ServerMessage;
+        await this.onMessage(message);
+      } catch (error) {
+        this.log(`failed to handle message: ${String(error)}`);
+      }
+    });
+
+    this.socket.on('close', () => {
+      this.presence.text = 'Underroot: disconnected';
+      this.log('disconnected');
+    });
+
+    this.socket.on('error', (error) => {
+      this.log(`socket error: ${String(error)}`);
+      void vscode.window.showErrorMessage(`Underroot connection failed: ${String(error)}`);
+    });
+  }
+
+  get serverUrl(): string {
+    return this.config.serverUrl ?? vscode.workspace.getConfiguration('underroot').get<string>('serverUrl', 'ws://localhost:3000/collab');
+  }
+
+  get binarySyncUrl(): string {
+    return this.config.binarySyncUrl ?? vscode.workspace.getConfiguration('underroot').get<string>('binarySyncUrl', 'http://localhost:3000');
+  }
+
+  send(message: ClientMessage): void {
+    if (this.socket?.readyState === WebSocket.OPEN) {
+      this.socket.send(JSON.stringify(message));
+    }
+  }
+
+  disconnect(): void {
+    this.socket?.close();
+    this.socket = undefined;
+    this.presence.text = 'Underroot: disconnected';
+  }
+
+  dispose(): void {
+    for (const watcher of [...this.binaryWatchers, ...this.textWatchers]) {
+      watcher.dispose();
+    }
+    this.disconnect();
+    vscode.Disposable.from(...this.disposables).dispose();
+  }
+
+  relativePathForUri(uri: vscode.Uri): string {
+    return path.relative(this.workspaceFolder.uri.fsPath, uri.fsPath).replace(/\\/g, '/');
+  }
+
+  async registerDocument(document: vscode.TextDocument, reopen = false): Promise<void> {
+    if (!this.shouldSyncTextDocument(document)) {
+      return;
+    }
+    const key = document.uri.toString();
+    let shared = this.docs.get(key);
+    if (!shared) {
+      shared = new SharedTextDocument(this, document);
+      this.docs.set(key, shared);
+    }
+    if (reopen && this.socket?.readyState === WebSocket.OPEN) {
+      shared.open();
+    }
+  }
+
+  private shouldSyncTextDocument(document: vscode.TextDocument): boolean {
+    if (document.uri.scheme !== 'file' || document.isUntitled) {
+      return false;
+    }
+    if (vscode.workspace.getWorkspaceFolder(document.uri)?.uri.toString() !== this.workspaceFolder.uri.toString()) {
+      return false;
+    }
+    const rel = this.relativePathForUri(document.uri);
+    return matchesProjectScopes(rel, this.textGlobs, this.excludeGlobs);
+  }
+
+  private async seedLocalTextDocuments(): Promise<void> {
+    for (const pattern of this.textGlobs) {
+      const files = await vscode.workspace.findFiles(
+        new vscode.RelativePattern(this.workspaceFolder, pattern),
+        buildExcludeGlob(this.excludeGlobs),
+      );
+      for (const file of files) {
+        const document = await vscode.workspace.openTextDocument(file);
+        await this.registerDocument(document, true);
+      }
+    }
+  }
+
+  private async materializeRemoteTextFiles(): Promise<void> {
+    for (const filePath of this.remoteDocFiles) {
+      const uri = vscode.Uri.joinPath(this.workspaceFolder.uri, filePath);
+      try {
+        await fs.access(uri.fsPath);
+      } catch {
+        await fs.mkdir(path.dirname(uri.fsPath), { recursive: true });
+        const response = await fetch(`${this.binarySyncUrl}/api/projects/${encodeURIComponent(this.projectId)}/docs/content?path=${encodeURIComponent(filePath)}`);
+        if (!response.ok) {
+          this.log(`failed to download text file ${filePath}: ${response.status}`);
+          continue;
+        }
+        await fs.writeFile(uri.fsPath, await response.text(), 'utf8');
+      }
+      const document = await vscode.workspace.openTextDocument(uri);
+      await this.registerDocument(document, true);
+    }
+  }
+
+  private async onMessage(message: ServerMessage): Promise<void> {
+    if (message.type === 'snapshot') {
+      const shared = this.findSharedDocumentByRelativePath(message.filePath);
+      if (!shared) {
+        return;
+      }
+      shared.applySnapshot(Buffer.from(message.update, 'base64'));
+      return;
+    }
+
+    if (message.type === 'update') {
+      const shared = this.findSharedDocumentByRelativePath(message.filePath);
+      if (!shared) {
+        return;
+      }
+      shared.applyRemoteUpdate(Buffer.from(message.update, 'base64'));
+      return;
+    }
+
+    if (message.type === 'presence') {
+      const others = message.clients.filter((client) => client.clientId !== this.clientId);
+      this.presence.text = others.length === 0
+        ? `Underroot: ${this.projectId}`
+        : `Underroot: ${others.map((client) => client.name).join(', ')}`;
+      return;
+    }
+
+    if (message.type === 'asset-manifest') {
+      this.binaryManifest = message.manifest;
+      await this.syncBinaryAssets();
+      return;
+    }
+
+    if (message.type === 'doc-list') {
+      this.remoteDocFiles = new Set(message.files.filter((filePath) => matchesProjectScopes(filePath, this.textGlobs, this.excludeGlobs)));
+      await this.materializeRemoteTextFiles();
+      return;
+    }
+
+    if (message.type === 'error') {
+      this.log(`server error: ${message.message}`);
+      void vscode.window.showErrorMessage(`Underroot server error: ${message.message}`);
+    }
+  }
+
+  private onDidChangeTextDocument(event: vscode.TextDocumentChangeEvent): void {
+    const shared = this.docs.get(event.document.uri.toString());
+    if (!shared) {
+      return;
+    }
+    shared.applyLocalChange(event);
+  }
+
+  private updatePresence(document: vscode.TextDocument | undefined): void {
+    const filePath = document && this.shouldSyncTextDocument(document) ? this.relativePathForUri(document.uri) : undefined;
+    this.send({
+      type: 'presence',
+      projectId: this.projectId,
+      clientId: this.clientId,
+      name: this.clientName,
+      filePath,
+    });
+  }
+
+  private async setupTextWatchers(): Promise<void> {
+    for (const watcher of this.textWatchers) {
+      watcher.dispose();
+    }
+    this.textWatchers.length = 0;
+
+    for (const pattern of this.textGlobs) {
+      const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(this.workspaceFolder, pattern));
+      const load = async (uri: vscode.Uri) => {
+        if (!matchesProjectScopes(this.relativePathForUri(uri), this.textGlobs, this.excludeGlobs)) {
+          return;
+        }
+        const document = await vscode.workspace.openTextDocument(uri);
+        await this.registerDocument(document, true);
+      };
+      watcher.onDidCreate(load, this, this.disposables);
+      watcher.onDidChange(load, this, this.disposables);
+      this.textWatchers.push(watcher);
+    }
+  }
+
+  private async setupBinaryWatchers(): Promise<void> {
+    for (const watcher of this.binaryWatchers) {
+      watcher.dispose();
+    }
+    this.binaryWatchers.length = 0;
+
+    for (const pattern of this.binaryGlobs) {
+      const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(this.workspaceFolder, pattern));
+      const upload = async (uri: vscode.Uri) => {
+        if (!matchesProjectScopes(this.relativePathForUri(uri), this.binaryGlobs, this.excludeGlobs)) {
+          return;
+        }
+        await this.uploadBinary(uri);
+      };
+      watcher.onDidCreate(upload, this, this.disposables);
+      watcher.onDidChange(upload, this, this.disposables);
+      this.binaryWatchers.push(watcher);
+    }
+  }
+
+  private async syncBinaryAssets(): Promise<void> {
+    for (const pattern of this.binaryGlobs) {
+      const files = await vscode.workspace.findFiles(
+        new vscode.RelativePattern(this.workspaceFolder, pattern),
+        buildExcludeGlob(this.excludeGlobs),
+      );
+      for (const file of files) {
+        await this.uploadBinary(file);
+      }
+    }
+
+    for (const [assetPath, version] of Object.entries(this.binaryManifest)) {
+      if (!matchesProjectScopes(assetPath, this.binaryGlobs, this.excludeGlobs)) {
+        continue;
+      }
+      const uri = vscode.Uri.joinPath(this.workspaceFolder.uri, assetPath);
+      let localHash = '';
+      try {
+        localHash = await sha256(await fs.readFile(uri.fsPath));
+      } catch {
+        localHash = '';
+      }
+      if (localHash === version.sha256) {
+        continue;
+      }
+      const response = await fetch(`${this.binarySyncUrl}/api/projects/${encodeURIComponent(this.projectId)}/assets/content?path=${encodeURIComponent(assetPath)}`);
+      if (!response.ok) {
+        this.log(`failed to download asset ${assetPath}: ${response.status}`);
+        continue;
+      }
+      const bytes = Buffer.from(await response.arrayBuffer());
+      await fs.mkdir(path.dirname(uri.fsPath), { recursive: true });
+      await fs.writeFile(uri.fsPath, bytes);
+      this.log(`downloaded asset ${assetPath} v${version.version}`);
+    }
+  }
+
+  private async uploadBinary(uri: vscode.Uri): Promise<void> {
+    const bytes = await fs.readFile(uri.fsPath);
+    const hash = await sha256(bytes);
+    const assetPath = this.relativePathForUri(uri);
+    if (this.binaryManifest[assetPath]?.sha256 === hash) {
+      return;
+    }
+    const response = await fetch(`${this.binarySyncUrl}/api/projects/${encodeURIComponent(this.projectId)}/assets?path=${encodeURIComponent(assetPath)}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: bytes,
+    });
+    if (!response.ok) {
+      this.log(`failed to upload asset ${assetPath}: ${response.status}`);
+      return;
+    }
+    this.log(`uploaded asset ${assetPath}`);
+  }
+
+  private findSharedDocumentByRelativePath(filePath: string): SharedTextDocument | undefined {
+    for (const shared of this.docs.values()) {
+      if (shared.relativePath === filePath) {
+        return shared;
+      }
+    }
+    return undefined;
+  }
+
+  private get textGlobs(): string[] {
+    return this.config.textGlobs ?? DEFAULT_TEXT_GLOBS;
+  }
+
+  private get binaryGlobs(): string[] {
+    return this.config.binaryGlobs ?? DEFAULT_BINARY_GLOBS;
+  }
+
+  private get excludeGlobs(): string[] {
+    return [UNDERROOT_CONFIG, ...(this.config.excludeGlobs ?? DEFAULT_EXCLUDE_GLOBS)];
+  }
+
+  private log(message: string): void {
+    this.output.appendLine(message);
+  }
+}
+
+let connection: UnderrootConnection | undefined;
+
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  context.subscriptions.push(vscode.commands.registerCommand('underroot.initializeProject', async () => {
+    await initializeProject();
+  }));
+
+  const configWatcher = vscode.workspace.createFileSystemWatcher(`**/${UNDERROOT_CONFIG}`);
+  const refreshConnection = async () => {
+    if (connection) {
+      return;
+    }
+    const refreshedProject = await loadProjectContext();
+    if (!refreshedProject) {
+      return;
+    }
+    connection = new UnderrootConnection(context, refreshedProject.workspaceFolder, refreshedProject.config);
+    context.subscriptions.push(connection);
+    await connection.connect();
+  };
+  configWatcher.onDidCreate(() => {
+    void refreshConnection();
+  });
+  configWatcher.onDidChange(() => {
+    void refreshConnection();
+  });
+  context.subscriptions.push(configWatcher);
+
+  context.subscriptions.push(vscode.commands.registerCommand('underroot.connect', async () => {
+    if (!connection) {
+      await refreshConnection();
+    }
+    if (!connection) {
+      return;
+    }
+    await connection.connect();
+    await vscode.window.showInformationMessage(`Underroot connected to ${connection.projectId}`);
+  }));
+
+  context.subscriptions.push(vscode.commands.registerCommand('underroot.disconnect', async () => {
+    connection?.disconnect();
+    await vscode.window.showInformationMessage('Underroot disconnected');
+  }));
+
+  context.subscriptions.push(vscode.workspace.onDidOpenTextDocument(async (document) => {
+    await connection?.registerDocument(document, true);
+  }));
+
+  const project = await loadProjectContext();
+  if (!project) {
+    return;
+  }
+
+  connection = new UnderrootConnection(context, project.workspaceFolder, project.config);
+  context.subscriptions.push(connection);
+  await connection.connect();
+}
+
+export function deactivate(): void {
+  connection?.dispose();
+}
+
+async function loadProjectContext(): Promise<{ workspaceFolder: vscode.WorkspaceFolder; config: UnderrootConfig } | undefined> {
+  for (const folder of vscode.workspace.workspaceFolders ?? []) {
+    const configUri = vscode.Uri.joinPath(folder.uri, UNDERROOT_CONFIG);
+    try {
+      const raw = await fs.readFile(configUri.fsPath, 'utf8');
+      const config = JSON.parse(raw) as UnderrootConfig;
+      if (!config.projectId) {
+        void vscode.window.showErrorMessage(`${UNDERROOT_CONFIG} in ${folder.name} must contain projectId`);
+        return undefined;
+      }
+      return { workspaceFolder: folder, config };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        void vscode.window.showErrorMessage(`Failed to read ${UNDERROOT_CONFIG}: ${String(error)}`);
+      }
+    }
+  }
+
+  void vscode.window.showWarningMessage(`Underroot is idle. Create ${UNDERROOT_CONFIG} in your project root to enable sync.`);
+  return undefined;
+}
+
+async function initializeProject(): Promise<void> {
+  const folders = vscode.workspace.workspaceFolders ?? [];
+  if (folders.length === 0) {
+    void vscode.window.showErrorMessage('Open a workspace folder before initializing underroot.');
+    return;
+  }
+
+  const folder = folders.length === 1
+    ? folders[0]
+    : await vscode.window.showWorkspaceFolderPick({ placeHolder: 'Select the project root for underroot.json' });
+  if (!folder) {
+    return;
+  }
+
+  const defaultProjectId = folder.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
+  const projectId = await vscode.window.showInputBox({
+    prompt: 'Underroot project ID',
+    value: defaultProjectId || 'paper',
+    validateInput: (value) => value.trim() ? undefined : 'projectId is required',
+  });
+  if (!projectId) {
+    return;
+  }
+
+  const configUri = vscode.Uri.joinPath(folder.uri, UNDERROOT_CONFIG);
+  try {
+    await fs.access(configUri.fsPath);
+    const overwrite = await vscode.window.showWarningMessage(
+      `${UNDERROOT_CONFIG} already exists in ${folder.name}. Overwrite it?`,
+      { modal: true },
+      'Overwrite',
+    );
+    if (overwrite !== 'Overwrite') {
+      return;
+    }
+  } catch {
+    // File does not exist yet.
+  }
+
+  const config: UnderrootConfig = {
+    projectId,
+    serverUrl: 'ws://localhost:3000/collab',
+    binarySyncUrl: 'http://localhost:3000',
+    textGlobs: DEFAULT_TEXT_GLOBS,
+    binaryGlobs: DEFAULT_BINARY_GLOBS,
+    excludeGlobs: DEFAULT_EXCLUDE_GLOBS,
+  };
+  await fs.writeFile(configUri.fsPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+  const document = await vscode.workspace.openTextDocument(configUri);
+  await vscode.window.showTextDocument(document);
+  void vscode.window.showInformationMessage(`Created ${UNDERROOT_CONFIG} for project ${projectId}.`);
+}
+
+function buildExcludeGlob(patterns: string[]): string | undefined {
+  if (patterns.length === 0) {
+    return undefined;
+  }
+  return `{${patterns.join(',')}}`;
+}
+
+function matchesProjectScopes(relativePath: string, includeGlobs: string[], excludeGlobs: string[]): boolean {
+  const included = includeGlobs.some((pattern) => minimatch(relativePath, pattern));
+  if (!included) {
+    return false;
+  }
+  return !excludeGlobs.some((pattern) => minimatch(relativePath, pattern));
+}
+
+function minimatch(filePath: string, pattern: string): boolean {
+  const normalizedPath = filePath.replace(/\\/g, '/');
+  const escaped = pattern
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*\/?/g, '::DOUBLE_STAR_DIR::')
+    .replace(/\*/g, '[^/]*')
+    .replace(/::DOUBLE_STAR_DIR::/g, '(?:.*/)?');
+  return new RegExp(`^${escaped}$`).test(normalizedPath);
+}
+
+async function sha256(bytes: Buffer): Promise<string> {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}

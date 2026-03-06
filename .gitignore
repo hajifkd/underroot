@@ -1,0 +1,7 @@
+node_modules/
+packages/*/dist/
+.underroot-data/
+.vscode-test/
+*.vsix
+test_sync/
+test_sync*/
