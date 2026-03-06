@@ -28,4 +28,4 @@ source "$HOME/.nvm/nvm.sh"
 npm run package:vsix
 ```
 
-This writes `underroot-0.1.0.vsix` at the repository root.
+This writes `underroot-0.1.1.vsix` at the repository root.

@@ -43,8 +43,6 @@ type ClientMessage =
 
 const REMOTE_ORIGIN = Symbol('underroot-remote');
 const UNDERROOT_CONFIG = 'underroot.json';
-const BASIC_PASSWORD_SECRET = 'underroot.basicPassword';
-const ACCESS_TOKEN_SECRET = 'underroot.accessToken';
 const DEFAULT_TEXT_GLOBS = ['**/*.tex', '**/*.bib', '**/*.sty', '**/*.cls', '**/*.csv'];
 const DEFAULT_BINARY_GLOBS = ['**/*.png', '**/*.jpg', '**/*.jpeg', '**/*.pdf', '**/*.zip'];
 const DEFAULT_EXCLUDE_GLOBS = ['**/.git/**', '**/node_modules/**', '**/.DS_Store'];
@@ -156,6 +154,7 @@ class UnderrootConnection implements vscode.Disposable {
   private remoteDocFiles = new Set<string>();
   private readonly binaryWatchers: vscode.FileSystemWatcher[] = [];
   private readonly textWatchers: vscode.FileSystemWatcher[] = [];
+  private hasShownAuthFailure = false;
 
   constructor(
     readonly context: vscode.ExtensionContext,
@@ -175,9 +174,18 @@ class UnderrootConnection implements vscode.Disposable {
       return;
     }
 
-    this.socket = new WebSocket(this.serverUrl, {
-      headers: await this.authHeaders(),
-    });
+    let headers: Record<string, string>;
+    try {
+      headers = await this.authHeaders();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.presence.text = 'Underroot: auth failed';
+      void vscode.window.showErrorMessage(`Underroot authentication failed: ${message}`);
+      throw error;
+    }
+
+    this.hasShownAuthFailure = false;
+    this.socket = new WebSocket(this.serverUrl, { headers });
 
     this.socket.on('open', async () => {
       this.log(`connected to ${this.serverUrl}`);
@@ -207,6 +215,9 @@ class UnderrootConnection implements vscode.Disposable {
     this.socket.on('close', () => {
       this.presence.text = 'Underroot: disconnected';
       this.log('disconnected');
+      if (this.hasShownAuthFailure) {
+        return;
+      }
     });
 
     this.socket.on('error', (error) => {
@@ -350,6 +361,12 @@ class UnderrootConnection implements vscode.Disposable {
 
     if (message.type === 'error') {
       this.log(`server error: ${message.message}`);
+      if (isAuthErrorMessage(message.message)) {
+        this.hasShownAuthFailure = true;
+        this.presence.text = 'Underroot: auth failed';
+        void vscode.window.showErrorMessage(`Underroot authentication failed: ${message.message}`);
+        return;
+      }
       void vscode.window.showErrorMessage(`Underroot server error: ${message.message}`);
     }
   }
@@ -514,7 +531,7 @@ class UnderrootConnection implements vscode.Disposable {
 
     if (this.authMode === 'basic') {
       const username = this.config.authUsername ?? '';
-      const password = await this.context.secrets.get(BASIC_PASSWORD_SECRET);
+      const password = await this.context.secrets.get(basicPasswordSecretKey(this.projectId));
       if (!username || !password) {
         throw new Error('basic auth is configured but credentials are missing');
       }
@@ -523,7 +540,7 @@ class UnderrootConnection implements vscode.Disposable {
       };
     }
 
-    const token = await this.context.secrets.get(ACCESS_TOKEN_SECRET);
+    const token = await this.context.secrets.get(accessTokenSecretKey(this.projectId));
     if (!token) {
       throw new Error('bearer auth is configured but no access token is stored');
     }
@@ -735,7 +752,7 @@ async function setBasicCredentials(context: vscode.ExtensionContext): Promise<vo
     authMode: 'basic',
     authUsername: username,
   });
-  await context.secrets.store(BASIC_PASSWORD_SECRET, password);
+  await context.secrets.store(basicPasswordSecretKey(project.config.projectId), password);
   void vscode.window.showInformationMessage('Underroot basic auth credentials stored.');
 }
 
@@ -757,14 +774,16 @@ async function setAccessToken(context: vscode.ExtensionContext): Promise<void> {
     authMode: 'bearer',
     authUsername: undefined,
   });
-  await context.secrets.store(ACCESS_TOKEN_SECRET, token.trim());
+  await context.secrets.store(accessTokenSecretKey(project.config.projectId), token.trim());
   void vscode.window.showInformationMessage('Underroot bearer token stored.');
 }
 
 async function clearStoredAuth(context: vscode.ExtensionContext): Promise<void> {
   const project = await loadProjectContext();
-  await context.secrets.delete(BASIC_PASSWORD_SECRET);
-  await context.secrets.delete(ACCESS_TOKEN_SECRET);
+  if (project) {
+    await context.secrets.delete(basicPasswordSecretKey(project.config.projectId));
+    await context.secrets.delete(accessTokenSecretKey(project.config.projectId));
+  }
   if (project) {
     await writeProjectConfig(project.workspaceFolder, {
       ...project.config,
@@ -785,4 +804,16 @@ function isValidConfig(config: Partial<UnderrootConfig>): config is UnderrootCon
 async function writeProjectConfig(workspaceFolder: vscode.WorkspaceFolder, config: UnderrootConfig): Promise<void> {
   const configUri = vscode.Uri.joinPath(workspaceFolder.uri, UNDERROOT_CONFIG);
   await fs.writeFile(configUri.fsPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+}
+
+function basicPasswordSecretKey(projectId: string): string {
+  return `underroot.basicPassword:${projectId}`;
+}
+
+function accessTokenSecretKey(projectId: string): string {
+  return `underroot.accessToken:${projectId}`;
+}
+
+function isAuthErrorMessage(message: string): boolean {
+  return /unauthorized|invalid bearer token|missing trusted identity header|forbidden/i.test(message);
 }

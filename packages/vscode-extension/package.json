@@ -1,7 +1,7 @@
 {
   "name": "underroot-vscode",
   "displayName": "Underroot",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "underroot",
   "description": "Minimal CRDT-backed collaborative TeX editing for VSCode.",
   "license": "MIT",
