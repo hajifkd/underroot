@@ -753,7 +753,8 @@ async function setBasicCredentials(context: vscode.ExtensionContext): Promise<vo
     authUsername: username,
   });
   await context.secrets.store(basicPasswordSecretKey(project.config.projectId), password);
-  void vscode.window.showInformationMessage('Underroot basic auth credentials stored.');
+  await reconnectWithProjectConfig(context);
+  void vscode.window.showInformationMessage('Underroot basic auth credentials stored and connection verified.');
 }
 
 async function setAccessToken(context: vscode.ExtensionContext): Promise<void> {
@@ -775,7 +776,8 @@ async function setAccessToken(context: vscode.ExtensionContext): Promise<void> {
     authUsername: undefined,
   });
   await context.secrets.store(accessTokenSecretKey(project.config.projectId), token.trim());
-  void vscode.window.showInformationMessage('Underroot bearer token stored.');
+  await reconnectWithProjectConfig(context);
+  void vscode.window.showInformationMessage('Underroot bearer token stored and connection verified.');
 }
 
 async function clearStoredAuth(context: vscode.ExtensionContext): Promise<void> {
@@ -792,6 +794,18 @@ async function clearStoredAuth(context: vscode.ExtensionContext): Promise<void> 
     });
   }
   void vscode.window.showInformationMessage('Underroot stored auth cleared.');
+}
+
+async function reconnectWithProjectConfig(context: vscode.ExtensionContext): Promise<void> {
+  const project = await loadProjectContext();
+  if (!project) {
+    return;
+  }
+
+  connection?.dispose();
+  connection = new UnderrootConnection(context, project.workspaceFolder, project.config);
+  context.subscriptions.push(connection);
+  await connection.connect();
 }
 
 function isValidConfig(config: Partial<UnderrootConfig>): config is UnderrootConfig {
