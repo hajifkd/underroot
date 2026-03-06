@@ -204,7 +204,7 @@ npm run package:vsix
 Install it into a normal VSCode instance:
 
 ```bash
-code --install-extension underroot-0.1.1.vsix
+code --install-extension underroot-0.2.0.vsix
 ```
 
 ## Current scope

@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 EXT_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
 ROOT_DIR=$(cd -- "$EXT_DIR/../.." && pwd)
-OUT_FILE="$ROOT_DIR/underroot-0.1.1.vsix"
+OUT_FILE="$ROOT_DIR/underroot-0.2.0.vsix"
 BUILD_DIR=$(mktemp -d /tmp/underroot-vsix.XXXXXX)
 trap 'rm -rf "$BUILD_DIR"' EXIT
 
