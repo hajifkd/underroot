@@ -18,9 +18,10 @@ type AssetManifest = Record<string, AssetVersion>;
 
 type UnderrootConfig = {
   projectId: string;
-  serverUrl?: string;
-  binarySyncUrl?: string;
-  authMode?: 'none' | 'basic' | 'bearer';
+  serverUrl: string;
+  binarySyncUrl: string;
+  authMode: 'none' | 'basic' | 'bearer';
+  authUsername?: string;
   textGlobs?: string[];
   binaryGlobs?: string[];
   excludeGlobs?: string[];
@@ -215,15 +216,15 @@ class UnderrootConnection implements vscode.Disposable {
   }
 
   get serverUrl(): string {
-    return this.config.serverUrl ?? vscode.workspace.getConfiguration('underroot').get<string>('serverUrl', 'ws://localhost:3000/collab');
+    return this.config.serverUrl;
   }
 
   get binarySyncUrl(): string {
-    return this.config.binarySyncUrl ?? vscode.workspace.getConfiguration('underroot').get<string>('binarySyncUrl', 'http://localhost:3000');
+    return this.config.binarySyncUrl;
   }
 
   get authMode(): 'none' | 'basic' | 'bearer' {
-    return this.config.authMode ?? vscode.workspace.getConfiguration('underroot').get<'none' | 'basic' | 'bearer'>('authMode', 'none');
+    return this.config.authMode;
   }
 
   send(message: ClientMessage): void {
@@ -512,7 +513,7 @@ class UnderrootConnection implements vscode.Disposable {
     }
 
     if (this.authMode === 'basic') {
-      const username = vscode.workspace.getConfiguration('underroot').get<string>('authUsername', '');
+      const username = this.config.authUsername ?? '';
       const password = await this.context.secrets.get(BASIC_PASSWORD_SECRET);
       if (!username || !password) {
         throw new Error('basic auth is configured but credentials are missing');
@@ -609,8 +610,8 @@ async function loadProjectContext(): Promise<{ workspaceFolder: vscode.Workspace
     try {
       const raw = await fs.readFile(configUri.fsPath, 'utf8');
       const config = JSON.parse(raw) as UnderrootConfig;
-      if (!config.projectId) {
-        void vscode.window.showErrorMessage(`${UNDERROOT_CONFIG} in ${folder.name} must contain projectId`);
+      if (!isValidConfig(config)) {
+        void vscode.window.showErrorMessage(`${UNDERROOT_CONFIG} in ${folder.name} is missing required fields`);
         return undefined;
       }
       return { workspaceFolder: folder, config };
@@ -709,9 +710,13 @@ async function sha256(bytes: Buffer): Promise<string> {
 }
 
 async function setBasicCredentials(context: vscode.ExtensionContext): Promise<void> {
+  const project = await loadProjectContext();
+  if (!project) {
+    return;
+  }
   const username = await vscode.window.showInputBox({
     prompt: 'Basic auth username',
-    value: vscode.workspace.getConfiguration('underroot').get<string>('authUsername', ''),
+    value: project.config.authUsername ?? '',
     validateInput: (value) => value.trim() ? undefined : 'username is required',
   });
   if (!username) {
@@ -725,13 +730,20 @@ async function setBasicCredentials(context: vscode.ExtensionContext): Promise<vo
   if (!password) {
     return;
   }
-  await vscode.workspace.getConfiguration('underroot').update('authMode', 'basic', vscode.ConfigurationTarget.Workspace);
-  await vscode.workspace.getConfiguration('underroot').update('authUsername', username, vscode.ConfigurationTarget.Workspace);
+  await writeProjectConfig(project.workspaceFolder, {
+    ...project.config,
+    authMode: 'basic',
+    authUsername: username,
+  });
   await context.secrets.store(BASIC_PASSWORD_SECRET, password);
   void vscode.window.showInformationMessage('Underroot basic auth credentials stored.');
 }
 
 async function setAccessToken(context: vscode.ExtensionContext): Promise<void> {
+  const project = await loadProjectContext();
+  if (!project) {
+    return;
+  }
   const token = await vscode.window.showInputBox({
     prompt: 'Underroot bearer token',
     password: true,
@@ -740,15 +752,37 @@ async function setAccessToken(context: vscode.ExtensionContext): Promise<void> {
   if (!token) {
     return;
   }
-  await vscode.workspace.getConfiguration('underroot').update('authMode', 'bearer', vscode.ConfigurationTarget.Workspace);
+  await writeProjectConfig(project.workspaceFolder, {
+    ...project.config,
+    authMode: 'bearer',
+    authUsername: undefined,
+  });
   await context.secrets.store(ACCESS_TOKEN_SECRET, token.trim());
   void vscode.window.showInformationMessage('Underroot bearer token stored.');
 }
 
 async function clearStoredAuth(context: vscode.ExtensionContext): Promise<void> {
+  const project = await loadProjectContext();
   await context.secrets.delete(BASIC_PASSWORD_SECRET);
   await context.secrets.delete(ACCESS_TOKEN_SECRET);
-  await vscode.workspace.getConfiguration('underroot').update('authMode', 'none', vscode.ConfigurationTarget.Workspace);
-  await vscode.workspace.getConfiguration('underroot').update('authUsername', '', vscode.ConfigurationTarget.Workspace);
+  if (project) {
+    await writeProjectConfig(project.workspaceFolder, {
+      ...project.config,
+      authMode: 'none',
+      authUsername: undefined,
+    });
+  }
   void vscode.window.showInformationMessage('Underroot stored auth cleared.');
+}
+
+function isValidConfig(config: Partial<UnderrootConfig>): config is UnderrootConfig {
+  return typeof config.projectId === 'string'
+    && typeof config.serverUrl === 'string'
+    && typeof config.binarySyncUrl === 'string'
+    && (config.authMode === 'none' || config.authMode === 'basic' || config.authMode === 'bearer');
+}
+
+async function writeProjectConfig(workspaceFolder: vscode.WorkspaceFolder, config: UnderrootConfig): Promise<void> {
+  const configUri = vscode.Uri.joinPath(workspaceFolder.uri, UNDERROOT_CONFIG);
+  await fs.writeFile(configUri.fsPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
 }

@@ -52,41 +52,7 @@
         "command": "underroot.disconnect",
         "title": "Underroot: Disconnect"
       }
-    ],
-    "configuration": {
-      "title": "Underroot",
-      "properties": {
-        "underroot.serverUrl": {
-          "type": "string",
-          "default": "ws://localhost:3000/collab",
-          "description": "Collaboration server WebSocket URL"
-        },
-        "underroot.authMode": {
-          "type": "string",
-          "enum": ["none", "basic", "bearer"],
-          "default": "none",
-          "description": "How the extension authenticates against the server or reverse proxy"
-        },
-        "underroot.authUsername": {
-          "type": "string",
-          "default": "",
-          "description": "Username for basic auth when underroot.authMode is basic"
-        },
-        "underroot.binarySyncUrl": {
-          "type": "string",
-          "default": "http://localhost:3000",
-          "description": "Base URL for binary sync API"
-        },
-        "underroot.binaryGlobs": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": ["**/*.png", "**/*.jpg", "**/*.jpeg", "**/*.pdf", "**/*.zip"],
-          "description": "Glob patterns treated as versioned binary assets"
-        }
-      }
-    }
+    ]
   },
   "scripts": {
     "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node18 --external:vscode --outfile=dist/extension.js",

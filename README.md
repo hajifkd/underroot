@@ -192,12 +192,7 @@ Commands:
 - `Underroot: Connect to Session`
 - `Underroot: Disconnect`
 
-Settings:
-
-- `underroot.serverUrl`
-- `underroot.binarySyncUrl`
-- `underroot.authMode`
-- `underroot.authUsername`
+Connection and auth settings live in `underroot.json`.
 
 Package the extension as a `.vsix`:
 
