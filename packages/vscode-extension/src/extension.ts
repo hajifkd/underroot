@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+import { diff3Merge } from 'node-diff3';
 import * as vscode from 'vscode';
 import WebSocket from 'ws';
 import * as Y from 'yjs';
@@ -16,6 +17,21 @@ type AssetVersion = {
 
 type AssetManifest = Record<string, AssetVersion>;
 
+type DocDescriptor = {
+  filePath: string;
+  revision: number;
+  contentHash: string;
+};
+
+type ShadowMetadata = {
+  serverOrigin: string;
+  projectUid: string;
+  relativePath: string;
+  absolutePath: string;
+  baseRevision: number;
+  baseHash: string;
+};
+
 type UnderrootConfig = {
   projectId: string;
   serverUrl: string;
@@ -28,11 +44,12 @@ type UnderrootConfig = {
 };
 
 type ServerMessage =
-  | { type: 'snapshot'; projectId: string; filePath: string; update: string }
-  | { type: 'update'; projectId: string; filePath: string; update: string }
+  | { type: 'snapshot'; projectId: string; projectUid: string; filePath: string; revision: number; contentHash: string; update: string }
+  | { type: 'update'; projectId: string; projectUid: string; filePath: string; revision: number; contentHash: string; update: string }
+  | { type: 'doc-meta'; projectId: string; projectUid: string; filePath: string; revision: number; contentHash: string }
   | { type: 'presence'; projectId: string; clients: Array<{ clientId: string; name: string; filePath?: string }> }
   | { type: 'asset-manifest'; projectId: string; manifest: AssetManifest }
-  | { type: 'doc-list'; projectId: string; files: string[] }
+  | { type: 'doc-list'; projectId: string; projectUid: string; files: DocDescriptor[] }
   | { type: 'error'; message: string };
 
 type ClientMessage =
@@ -41,7 +58,18 @@ type ClientMessage =
   | { type: 'update'; projectId: string; filePath: string; update: string }
   | { type: 'presence'; projectId: string; clientId: string; name: string; filePath?: string };
 
+type LoadedProject = {
+  workspaceFolder: vscode.WorkspaceFolder;
+  config: UnderrootConfig;
+};
+
+type ShadowRecord = {
+  metadata: ShadowMetadata;
+  text: string;
+};
+
 const REMOTE_ORIGIN = Symbol('underroot-remote');
+const EXTERNAL_MERGE_ORIGIN = Symbol('underroot-external-merge');
 const UNDERROOT_CONFIG = 'underroot.json';
 const DEFAULT_TEXT_GLOBS = ['**/*.tex', '**/*.bib', '**/*.sty', '**/*.cls', '**/*.csv'];
 const DEFAULT_BINARY_GLOBS = ['**/*.png', '**/*.jpg', '**/*.jpeg', '**/*.pdf', '**/*.zip'];
@@ -52,36 +80,15 @@ class SharedTextDocument {
   private readonly ytext = this.ydoc.getText('content');
   private suppressLocalChanges = false;
   private initialized = false;
+  private applyingDocumentText = false;
+  private projectUid: string | undefined;
+  private revision = 0;
+  private contentHash = hashText('');
 
   constructor(
     private readonly connection: UnderrootConnection,
     readonly document: vscode.TextDocument,
   ) {
-    this.ytext.observe(async () => {
-      if (this.suppressLocalChanges) {
-        return;
-      }
-
-      const content = this.ytext.toString();
-      if (content === this.document.getText()) {
-        return;
-      }
-
-      this.suppressLocalChanges = true;
-      try {
-        const edit = new vscode.WorkspaceEdit();
-        edit.replace(
-          this.document.uri,
-          new vscode.Range(this.document.positionAt(0), this.document.positionAt(this.document.getText().length)),
-          content,
-        );
-        await vscode.workspace.applyEdit(edit);
-        await this.document.save();
-      } finally {
-        this.suppressLocalChanges = false;
-      }
-    });
-
     this.ydoc.on('update', (update: Uint8Array, origin: unknown) => {
       if (origin === REMOTE_ORIGIN) {
         return;
@@ -93,10 +100,44 @@ class SharedTextDocument {
         update: Buffer.from(update).toString('base64'),
       });
     });
+
+    this.ytext.observe((_event, transaction) => {
+      if (this.suppressLocalChanges || transaction.origin === REMOTE_ORIGIN) {
+        return;
+      }
+      if (this.ytext.toString() === this.document.getText()) {
+        return;
+      }
+      void this.materializeCurrentText();
+    });
   }
 
   get relativePath(): string {
     return this.connection.relativePathForUri(this.document.uri);
+  }
+
+  get absolutePath(): string {
+    return this.document.uri.fsPath;
+  }
+
+  get currentText(): string {
+    return this.ytext.toString();
+  }
+
+  get currentProjectUid(): string | undefined {
+    return this.projectUid;
+  }
+
+  get currentRevision(): number {
+    return this.revision;
+  }
+
+  get currentContentHash(): string {
+    return this.contentHash;
+  }
+
+  get hasConsistentServerState(): boolean {
+    return !!this.projectUid && this.contentHash === hashText(this.currentText);
   }
 
   open(): void {
@@ -107,7 +148,7 @@ class SharedTextDocument {
     });
   }
 
-  applySnapshot(update: Uint8Array): void {
+  applySnapshot(projectUid: string, revision: number, contentHash: string, update: Uint8Array): void {
     Y.applyUpdate(this.ydoc, update, REMOTE_ORIGIN);
     if (!this.initialized && this.ytext.length === 0 && this.document.getText().length > 0) {
       this.ydoc.transact(() => {
@@ -115,10 +156,20 @@ class SharedTextDocument {
       }, this);
     }
     this.initialized = true;
+    this.updateServerMetadata(projectUid, revision, contentHash);
   }
 
-  applyRemoteUpdate(update: Uint8Array): void {
+  applyRemoteUpdate(projectUid: string, revision: number, contentHash: string, update: Uint8Array): void {
     Y.applyUpdate(this.ydoc, update, REMOTE_ORIGIN);
+    this.updateServerMetadata(projectUid, revision, contentHash);
+    void this.materializeCurrentText();
+  }
+
+  updateServerMetadata(projectUid: string, revision: number, contentHash: string): void {
+    this.projectUid = projectUid;
+    this.revision = revision;
+    this.contentHash = contentHash;
+    void this.connection.syncShadowForShared(this);
   }
 
   applyLocalChange(event: vscode.TextDocumentChangeEvent): void {
@@ -138,6 +189,48 @@ class SharedTextDocument {
       }
     }, this);
   }
+
+  async materializeCurrentText(): Promise<void> {
+    const content = this.currentText;
+    if (content === this.document.getText()) {
+      return;
+    }
+
+    this.suppressLocalChanges = true;
+    this.applyingDocumentText = true;
+    try {
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(
+        this.document.uri,
+        new vscode.Range(this.document.positionAt(0), this.document.positionAt(this.document.getText().length)),
+        content,
+      );
+      await vscode.workspace.applyEdit(edit);
+      await this.document.save();
+    } finally {
+      this.applyingDocumentText = false;
+      this.suppressLocalChanges = false;
+    }
+  }
+
+  async overwriteWithText(text: string, origin: unknown): Promise<void> {
+    this.ydoc.transact(() => {
+      const existing = this.ytext.toString();
+      if (existing.length > 0) {
+        this.ytext.delete(0, existing.length);
+      }
+      if (text.length > 0) {
+        this.ytext.insert(0, text);
+      }
+    }, origin);
+    if (text !== this.document.getText()) {
+      await this.materializeCurrentText();
+    }
+  }
+
+  isApplyingManagedDocumentText(): boolean {
+    return this.applyingDocumentText;
+  }
 }
 
 class UnderrootConnection implements vscode.Disposable {
@@ -147,14 +240,18 @@ class UnderrootConnection implements vscode.Disposable {
 
   private socket: WebSocket | undefined;
   private readonly docs = new Map<string, SharedTextDocument>();
+  private readonly docsByRelativePath = new Map<string, SharedTextDocument>();
+  private readonly docDescriptors = new Map<string, DocDescriptor>();
+  private readonly externalMergeLocks = new Set<string>();
   private readonly disposables: vscode.Disposable[] = [];
   private readonly output = vscode.window.createOutputChannel('Underroot');
   private readonly presence = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 10);
+  private readonly shadowRootUri: vscode.Uri;
   private binaryManifest: AssetManifest = {};
-  private remoteDocFiles = new Set<string>();
   private readonly binaryWatchers: vscode.FileSystemWatcher[] = [];
   private readonly textWatchers: vscode.FileSystemWatcher[] = [];
   private hasShownAuthFailure = false;
+  private projectUid: string | undefined;
 
   constructor(
     readonly context: vscode.ExtensionContext,
@@ -162,6 +259,7 @@ class UnderrootConnection implements vscode.Disposable {
     readonly config: UnderrootConfig,
   ) {
     this.projectId = config.projectId;
+    this.shadowRootUri = context.storageUri ?? vscode.Uri.joinPath(context.globalStorageUri, hashText(workspaceFolder.uri.fsPath));
     this.presence.text = 'Underroot: offline';
     this.presence.show();
     this.disposables.push(this.output, this.presence);
@@ -185,6 +283,7 @@ class UnderrootConnection implements vscode.Disposable {
     }
 
     this.hasShownAuthFailure = false;
+    await fs.mkdir(this.shadowRootUri.fsPath, { recursive: true });
     this.socket = new WebSocket(this.serverUrl, { headers });
 
     this.socket.on('open', async () => {
@@ -271,10 +370,34 @@ class UnderrootConnection implements vscode.Disposable {
     if (!shared) {
       shared = new SharedTextDocument(this, document);
       this.docs.set(key, shared);
+      this.docsByRelativePath.set(shared.relativePath, shared);
+      const descriptor = this.docDescriptors.get(shared.relativePath);
+      if (descriptor && this.projectUid) {
+        shared.updateServerMetadata(this.projectUid, descriptor.revision, descriptor.contentHash);
+      }
     }
     if (reopen && this.socket?.readyState === WebSocket.OPEN) {
       shared.open();
     }
+  }
+
+  async syncShadowForShared(shared: SharedTextDocument): Promise<void> {
+    if (!shared.currentProjectUid) {
+      return;
+    }
+    const text = shared.currentText;
+    if (hashText(text) !== shared.currentContentHash) {
+      return;
+    }
+    const metadata: ShadowMetadata = {
+      serverOrigin: this.binarySyncUrl,
+      projectUid: shared.currentProjectUid,
+      relativePath: shared.relativePath,
+      absolutePath: shared.absolutePath,
+      baseRevision: shared.currentRevision,
+      baseHash: shared.currentContentHash,
+    };
+    await this.writeShadowRecord(shared.absolutePath, { metadata, text });
   }
 
   private shouldSyncTextDocument(document: vscode.TextDocument): boolean {
@@ -302,15 +425,18 @@ class UnderrootConnection implements vscode.Disposable {
   }
 
   private async materializeRemoteTextFiles(): Promise<void> {
-    for (const filePath of this.remoteDocFiles) {
-      const uri = vscode.Uri.joinPath(this.workspaceFolder.uri, filePath);
+    for (const descriptor of this.docDescriptors.values()) {
+      if (!matchesProjectScopes(descriptor.filePath, this.textGlobs, this.excludeGlobs)) {
+        continue;
+      }
+      const uri = vscode.Uri.joinPath(this.workspaceFolder.uri, descriptor.filePath);
       try {
         await fs.access(uri.fsPath);
       } catch {
         await fs.mkdir(path.dirname(uri.fsPath), { recursive: true });
-        const response = await this.authorizedFetch(`${this.binarySyncUrl}/api/projects/${encodeURIComponent(this.projectId)}/docs/content?path=${encodeURIComponent(filePath)}`);
+        const response = await this.authorizedFetch(`${this.binarySyncUrl}/api/projects/${encodeURIComponent(this.projectId)}/docs/content?path=${encodeURIComponent(descriptor.filePath)}`);
         if (!response.ok) {
-          this.log(`failed to download text file ${filePath}: ${response.status}`);
+          this.log(`failed to download text file ${descriptor.filePath}: ${response.status}`);
           continue;
         }
         await fs.writeFile(uri.fsPath, await response.text(), 'utf8');
@@ -322,20 +448,34 @@ class UnderrootConnection implements vscode.Disposable {
 
   private async onMessage(message: ServerMessage): Promise<void> {
     if (message.type === 'snapshot') {
+      this.projectUid = message.projectUid;
+      this.docDescriptors.set(message.filePath, { filePath: message.filePath, revision: message.revision, contentHash: message.contentHash });
       const shared = this.findSharedDocumentByRelativePath(message.filePath);
       if (!shared) {
         return;
       }
-      shared.applySnapshot(Buffer.from(message.update, 'base64'));
+      shared.applySnapshot(message.projectUid, message.revision, message.contentHash, Buffer.from(message.update, 'base64'));
       return;
     }
 
     if (message.type === 'update') {
+      this.projectUid = message.projectUid;
+      this.docDescriptors.set(message.filePath, { filePath: message.filePath, revision: message.revision, contentHash: message.contentHash });
       const shared = this.findSharedDocumentByRelativePath(message.filePath);
       if (!shared) {
         return;
       }
-      shared.applyRemoteUpdate(Buffer.from(message.update, 'base64'));
+      shared.applyRemoteUpdate(message.projectUid, message.revision, message.contentHash, Buffer.from(message.update, 'base64'));
+      return;
+    }
+
+    if (message.type === 'doc-meta') {
+      this.projectUid = message.projectUid;
+      this.docDescriptors.set(message.filePath, { filePath: message.filePath, revision: message.revision, contentHash: message.contentHash });
+      const shared = this.findSharedDocumentByRelativePath(message.filePath);
+      if (shared) {
+        shared.updateServerMetadata(message.projectUid, message.revision, message.contentHash);
+      }
       return;
     }
 
@@ -354,7 +494,11 @@ class UnderrootConnection implements vscode.Disposable {
     }
 
     if (message.type === 'doc-list') {
-      this.remoteDocFiles = new Set(message.files.filter((filePath) => matchesProjectScopes(filePath, this.textGlobs, this.excludeGlobs)));
+      this.projectUid = message.projectUid;
+      this.docDescriptors.clear();
+      for (const descriptor of message.files) {
+        this.docDescriptors.set(descriptor.filePath, descriptor);
+      }
       await this.materializeRemoteTextFiles();
       return;
     }
@@ -398,15 +542,14 @@ class UnderrootConnection implements vscode.Disposable {
 
     for (const pattern of this.textGlobs) {
       const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(this.workspaceFolder, pattern));
-      const load = async (uri: vscode.Uri) => {
+      const handle = async (uri: vscode.Uri) => {
         if (!matchesProjectScopes(this.relativePathForUri(uri), this.textGlobs, this.excludeGlobs)) {
           return;
         }
-        const document = await vscode.workspace.openTextDocument(uri);
-        await this.registerDocument(document, true);
+        await this.handleFilesystemTextChange(uri);
       };
-      watcher.onDidCreate(load, this, this.disposables);
-      watcher.onDidChange(load, this, this.disposables);
+      watcher.onDidCreate(handle, this, this.disposables);
+      watcher.onDidChange(handle, this, this.disposables);
       this.textWatchers.push(watcher);
     }
   }
@@ -429,6 +572,182 @@ class UnderrootConnection implements vscode.Disposable {
       watcher.onDidChange(upload, this, this.disposables);
       this.binaryWatchers.push(watcher);
     }
+  }
+
+  private async handleFilesystemTextChange(uri: vscode.Uri): Promise<void> {
+    const lockKey = uri.toString();
+    if (this.externalMergeLocks.has(lockKey)) {
+      return;
+    }
+    this.externalMergeLocks.add(lockKey);
+
+    try {
+      const document = await vscode.workspace.openTextDocument(uri);
+      await this.registerDocument(document, true);
+      const shared = this.docs.get(lockKey);
+      if (!shared) {
+        return;
+      }
+      if (!shared.currentProjectUid && !this.docDescriptors.has(shared.relativePath)) {
+        return;
+      }
+      if (shared.isApplyingManagedDocumentText()) {
+        return;
+      }
+
+      const diskText = await fs.readFile(uri.fsPath, 'utf8');
+      const currentText = shared.currentText;
+      const descriptor = this.docDescriptors.get(shared.relativePath);
+      if (descriptor && currentText.length === 0 && hashText(diskText) === descriptor.contentHash) {
+        return;
+      }
+      if (diskText === currentText) {
+        return;
+      }
+
+      if (document.isDirty) {
+        await this.resolveExternalConflict(shared, diskText, 'The file has unsaved VSCode changes and external disk changes.');
+        return;
+      }
+
+      const shadow = await this.readShadowRecord(shared.absolutePath);
+      if (!shadow || !this.canAutoMerge(shared, shadow)) {
+        await this.resolveExternalConflict(shared, diskText, 'Underroot could not prove the local shadow copy is a valid ancestor.');
+        return;
+      }
+
+      const merged = mergeTexts(shadow.text, currentText, diskText);
+      if (!merged.ok) {
+        await this.resolveExternalConflict(shared, diskText, 'Underroot could not merge external disk changes with concurrent collaborative edits.');
+        return;
+      }
+
+      if (merged.text === currentText) {
+        await shared.materializeCurrentText();
+        return;
+      }
+
+      await shared.overwriteWithText(merged.text, EXTERNAL_MERGE_ORIGIN);
+      this.log(`merged external changes into ${shared.relativePath}`);
+    } catch (error) {
+      this.log(`failed to process external change for ${uri.fsPath}: ${String(error)}`);
+    } finally {
+      this.externalMergeLocks.delete(lockKey);
+    }
+  }
+
+  private canAutoMerge(shared: SharedTextDocument, shadow: ShadowRecord): boolean {
+    if (!shared.currentProjectUid || !this.projectUid) {
+      return false;
+    }
+    if (shadow.metadata.serverOrigin !== this.binarySyncUrl) {
+      return false;
+    }
+    if (shadow.metadata.projectUid !== shared.currentProjectUid) {
+      return false;
+    }
+    if (shadow.metadata.relativePath !== shared.relativePath) {
+      return false;
+    }
+    if (path.resolve(shadow.metadata.absolutePath) !== path.resolve(shared.absolutePath)) {
+      return false;
+    }
+    if (shadow.metadata.baseHash !== hashText(shadow.text)) {
+      return false;
+    }
+    if (shadow.metadata.baseRevision > shared.currentRevision) {
+      return false;
+    }
+    return true;
+  }
+
+  private async resolveExternalConflict(shared: SharedTextDocument, diskText: string, reason: string): Promise<void> {
+    const backupPath = `${shared.absolutePath}.bak`;
+    await fs.writeFile(backupPath, diskText, 'utf8');
+
+    const remoteText = shared.currentText;
+    const remoteUri = await this.writeConflictSnapshot(shared, remoteText);
+    const backupUri = vscode.Uri.file(backupPath);
+    this.log(`external merge conflict in ${shared.relativePath}; local backup written to ${backupPath}`);
+
+    while (true) {
+      const choice = await vscode.window.showWarningMessage(
+        `${reason} Choose which version should become authoritative for ${shared.relativePath}. A local backup was written to ${path.basename(backupPath)}.`,
+        { modal: true },
+        'Accept Local',
+        'Accept Remote',
+        'Open Diff',
+      );
+
+      if (choice === 'Accept Local') {
+        await shared.overwriteWithText(diskText, EXTERNAL_MERGE_ORIGIN);
+        return;
+      }
+
+      if (choice === 'Accept Remote') {
+        await shared.materializeCurrentText();
+        return;
+      }
+
+      if (choice === 'Open Diff') {
+        await vscode.commands.executeCommand(
+          'vscode.diff',
+          uriWithLabel(backupUri, 'Local (.bak)'),
+          uriWithLabel(remoteUri, 'Remote'),
+          `Underroot conflict: ${shared.relativePath}`,
+        );
+        continue;
+      }
+
+      return;
+    }
+  }
+
+  private async writeConflictSnapshot(shared: SharedTextDocument, text: string): Promise<vscode.Uri> {
+    const dir = vscode.Uri.joinPath(this.shadowRootUri, 'conflicts');
+    await fs.mkdir(dir.fsPath, { recursive: true });
+    const safePath = shared.relativePath.replace(/[\\/]/g, '__');
+    const file = vscode.Uri.joinPath(dir, `${safePath}.remote`);
+    await fs.writeFile(file.fsPath, text, 'utf8');
+    return file;
+  }
+
+  private async shadowPathsForAbsolutePath(absolutePath: string): Promise<{ dir: string; metaPath: string; textPath: string }> {
+    const key = hashText(`${this.binarySyncUrl}\n${this.projectId}\n${this.workspaceFolder.uri.fsPath}\n${absolutePath}`);
+    const dir = path.join(this.shadowRootUri.fsPath, 'shadow', key);
+    return {
+      dir,
+      metaPath: path.join(dir, 'meta.json'),
+      textPath: path.join(dir, 'base.txt'),
+    };
+  }
+
+  private async readShadowRecord(absolutePath: string): Promise<ShadowRecord | undefined> {
+    const paths = await this.shadowPathsForAbsolutePath(absolutePath);
+    try {
+      const [metadataRaw, text] = await Promise.all([
+        fs.readFile(paths.metaPath, 'utf8'),
+        fs.readFile(paths.textPath, 'utf8'),
+      ]);
+      return {
+        metadata: JSON.parse(metadataRaw) as ShadowMetadata,
+        text,
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
+  private async writeShadowRecord(absolutePath: string, record: ShadowRecord): Promise<void> {
+    const paths = await this.shadowPathsForAbsolutePath(absolutePath);
+    await fs.mkdir(paths.dir, { recursive: true });
+    await Promise.all([
+      fs.writeFile(paths.metaPath, `${JSON.stringify(record.metadata, null, 2)}\n`, 'utf8'),
+      fs.writeFile(paths.textPath, record.text, 'utf8'),
+    ]);
   }
 
   private async syncBinaryAssets(): Promise<void> {
@@ -488,12 +807,7 @@ class UnderrootConnection implements vscode.Disposable {
   }
 
   private findSharedDocumentByRelativePath(filePath: string): SharedTextDocument | undefined {
-    for (const shared of this.docs.values()) {
-      if (shared.relativePath === filePath) {
-        return shared;
-      }
-    }
-    return undefined;
+    return this.docsByRelativePath.get(filePath);
   }
 
   private get textGlobs(): string[] {
@@ -568,13 +882,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   const configWatcher = vscode.workspace.createFileSystemWatcher(`**/${UNDERROOT_CONFIG}`);
   const refreshConnection = async () => {
-    if (connection) {
-      return;
-    }
     const refreshedProject = await loadProjectContext();
     if (!refreshedProject) {
       return;
     }
+    if (connection && connection.workspaceFolder.uri.toString() === refreshedProject.workspaceFolder.uri.toString() && connection.projectId === refreshedProject.config.projectId) {
+      return;
+    }
+    connection?.dispose();
     connection = new UnderrootConnection(context, refreshedProject.workspaceFolder, refreshedProject.config);
     context.subscriptions.push(connection);
     await connection.connect();
@@ -621,7 +936,7 @@ export function deactivate(): void {
   connection?.dispose();
 }
 
-async function loadProjectContext(): Promise<{ workspaceFolder: vscode.WorkspaceFolder; config: UnderrootConfig } | undefined> {
+async function loadProjectContext(): Promise<LoadedProject | undefined> {
   for (const folder of vscode.workspace.workspaceFolders ?? []) {
     const configUri = vscode.Uri.joinPath(folder.uri, UNDERROOT_CONFIG);
     try {
@@ -720,6 +1035,10 @@ function minimatch(filePath: string, pattern: string): boolean {
     .replace(/\*/g, '[^/]*')
     .replace(/::DOUBLE_STAR_DIR::/g, '(?:.*/)?');
   return new RegExp(`^${escaped}$`).test(normalizedPath);
+}
+
+function hashText(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
 }
 
 async function sha256(bytes: Buffer): Promise<string> {
@@ -830,4 +1149,29 @@ function accessTokenSecretKey(projectId: string): string {
 
 function isAuthErrorMessage(message: string): boolean {
   return /unauthorized|invalid bearer token|missing trusted identity header|forbidden/i.test(message);
+}
+
+function splitLines(text: string): string[] {
+  if (text.length === 0) {
+    return [];
+  }
+  const matches = text.match(/.*?(?:\n|$)/g) ?? [];
+  return matches.filter((line) => line.length > 0);
+}
+
+function mergeTexts(base: string, remote: string, local: string): { ok: true; text: string } | { ok: false } {
+  const result = diff3Merge(splitLines(remote), splitLines(base), splitLines(local));
+  const merged: string[] = [];
+  for (const chunk of result) {
+    if ('ok' in chunk) {
+      merged.push(...chunk.ok);
+      continue;
+    }
+    return { ok: false };
+  }
+  return { ok: true, text: merged.join('') };
+}
+
+function uriWithLabel(uri: vscode.Uri, label: string): vscode.Uri {
+  return uri.with({ fragment: label });
 }

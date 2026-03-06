@@ -60,6 +60,7 @@
     "package:vsix": "./scripts/package-vsix.sh"
   },
   "dependencies": {
+    "node-diff3": "^3.2.0",
     "yjs": "^13.6.24",
     "ws": "^8.18.1"
   },

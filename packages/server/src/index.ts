@@ -7,7 +7,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { WebSocketServer, type WebSocket } from 'ws';
 import * as Y from 'yjs';
 
-import { createAuthStore, type Actor, type AuthStore, type Role } from './store.js';
+import { createAuthStore, type Actor, type Role } from './store.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,6 +31,20 @@ type AccessContext = {
   role: Role;
 };
 
+type DocVersion = {
+  revision: number;
+  contentHash: string;
+};
+
+type DocDescriptor = DocVersion & {
+  filePath: string;
+};
+
+type ProjectDescriptor = {
+  projectId: string;
+  projectUid: string;
+};
+
 type AssetVersion = {
   version: number;
   sha256: string;
@@ -40,10 +54,11 @@ type AssetVersion = {
 };
 
 type AssetManifest = Record<string, AssetVersion>;
+type DocRegistry = Record<string, DocVersion>;
 
 type ProjectState = {
   docs: Map<string, Y.Doc>;
-  docFiles: Set<string>;
+  docRegistry: Map<string, DocVersion>;
   sockets: Set<WebSocket>;
   awareness: Map<WebSocket, PresenceMessage>;
 };
@@ -79,11 +94,12 @@ type UpdateMessage = {
 type ClientMessage = JoinMessage | OpenMessage | UpdateMessage | PresenceMessage;
 
 type ServerMessage =
-  | { type: 'snapshot'; projectId: string; filePath: string; update: string }
-  | { type: 'update'; projectId: string; filePath: string; update: string }
+  | ({ type: 'snapshot'; update: string } & ProjectDescriptor & DocDescriptor)
+  | ({ type: 'update'; update: string } & ProjectDescriptor & DocDescriptor)
+  | ({ type: 'doc-meta' } & ProjectDescriptor & DocDescriptor)
+  | ({ type: 'doc-list'; files: DocDescriptor[] } & ProjectDescriptor)
   | { type: 'presence'; projectId: string; clients: Array<Omit<PresenceMessage, 'type' | 'projectId'>> }
   | { type: 'asset-manifest'; projectId: string; manifest: AssetManifest }
-  | { type: 'doc-list'; projectId: string; files: string[] }
   | { type: 'error'; message: string };
 
 type AuthedRequest = Request & {
@@ -103,11 +119,12 @@ app.get('/healthz', (_req, res) => {
   res.json({ ok: true, authMode, dbBackend: authStore.backend });
 });
 
-app.get('/api/projects/:projectId/me', withProjectAccess(), (req, res) => {
+app.get('/api/projects/:projectId/me', withProjectAccess(), async (req, res) => {
   const authedReq = req as AuthedRequest;
   const projectId = readInput(req.params.projectId);
   res.json({
     projectId,
+    projectUid: await ensureProjectUid(projectId),
     actor: authedReq.access?.actor,
     role: authedReq.access?.role,
   });
@@ -116,7 +133,7 @@ app.get('/api/projects/:projectId/me', withProjectAccess(), (req, res) => {
 app.get('/api/projects/:projectId/members', withProjectAccess(), async (req, res) => {
   const projectId = readInput(req.params.projectId);
   const members = await authStore.listMembers(projectId);
-  res.json({ projectId, members });
+  res.json({ projectId, projectUid: await ensureProjectUid(projectId), members });
 });
 
 app.post('/api/projects/:projectId/members', withProjectAccess('owner'), async (req, res) => {
@@ -139,6 +156,7 @@ app.post('/api/projects/:projectId/members', withProjectAccess('owner'), async (
   });
   res.status(201).json({
     projectId,
+    projectUid: await ensureProjectUid(projectId),
     member: {
       ...actor,
       role,
@@ -170,16 +188,7 @@ app.post('/api/projects/:projectId/tokens', withProjectAccess('owner'), async (r
     email: null,
   });
 
-  await authStore.insertProjectToken({
-    tokenId,
-    projectId,
-    actorId: actor.id,
-    role,
-    label,
-    tokenHash,
-    createdAt: now(),
-    expiresAt,
-  });
+  await authStore.insertProjectToken({ tokenId, projectId, actorId: actor.id, role, label, tokenHash, createdAt: now(), expiresAt });
   await authStore.upsertMembership(projectId, actor.id, role, now());
   await insertAuditEvent(projectId, actor.id, 'token.issued', undefined, {
     issuedByActorId: (req as AuthedRequest).access?.actor.id,
@@ -190,6 +199,7 @@ app.post('/api/projects/:projectId/tokens', withProjectAccess('owner'), async (r
 
   res.status(201).json({
     projectId,
+    projectUid: await ensureProjectUid(projectId),
     token: plaintext,
     label,
     displayName,
@@ -200,21 +210,28 @@ app.post('/api/projects/:projectId/tokens', withProjectAccess('owner'), async (r
 
 app.get('/api/projects/:projectId/docs', withProjectAccess(), async (req, res) => {
   const projectId = readInput(req.params.projectId);
-  const files = await loadDocRegistry(projectId);
-  res.json({ projectId, files });
+  res.json({
+    projectId,
+    projectUid: await ensureProjectUid(projectId),
+    files: await listDocDescriptors(projectId),
+  });
 });
 
 app.get('/api/projects/:projectId/docs/content', withProjectAccess(), async (req, res) => {
   const projectId = readInput(req.params.projectId);
   const filePath = normalizeDocPath(readInput(req.query.path));
   const doc = await loadDoc(projectId, filePath);
+  const descriptor = await ensureDocDescriptor(projectId, filePath, doc);
+  res.setHeader('x-underroot-project-uid', await ensureProjectUid(projectId));
+  res.setHeader('x-underroot-revision', String(descriptor.revision));
+  res.setHeader('x-underroot-content-hash', descriptor.contentHash);
   res.type('text/plain').send(doc.getText('content').toString());
 });
 
 app.get('/api/projects/:projectId/assets/manifest', withProjectAccess(), async (req, res) => {
   const projectId = readInput(req.params.projectId);
   const manifest = await loadManifest(projectId);
-  res.json({ projectId, manifest });
+  res.json({ projectId, projectUid: await ensureProjectUid(projectId), manifest });
 });
 
 app.get('/api/projects/:projectId/assets/content', withProjectAccess(), async (req, res) => {
@@ -247,7 +264,7 @@ app.post('/api/projects/:projectId/assets', withProjectAccess(), express.raw({ l
   const manifest = await loadManifest(projectId);
   const current = manifest[assetPath];
   if (current?.sha256 === sha256Value) {
-    res.json({ projectId: req.params.projectId, path: assetPath, version: current.version, unchanged: true });
+    res.json({ projectId, path: assetPath, version: current.version, unchanged: true });
     return;
   }
 
@@ -259,19 +276,10 @@ app.post('/api/projects/:projectId/assets', withProjectAccess(), express.raw({ l
   await fs.mkdir(path.dirname(absoluteBlobPath), { recursive: true });
   await fs.writeFile(absoluteBlobPath, body);
 
-  manifest[assetPath] = {
-    version,
-    sha256: sha256Value,
-    size: body.length,
-    storedAt,
-    blobPath,
-  };
+  manifest[assetPath] = { version, sha256: sha256Value, size: body.length, storedAt, blobPath };
   await saveManifest(projectId, manifest);
   broadcastAssetManifest(projectId, manifest);
-  await insertAuditEvent(projectId, (req as AuthedRequest).access?.actor.id ?? null, 'asset.updated', assetPath, {
-    version,
-    size: body.length,
-  });
+  await insertAuditEvent(projectId, (req as AuthedRequest).access?.actor.id ?? null, 'asset.updated', assetPath, { version, size: body.length });
 
   res.json({ projectId, path: assetPath, version, unchanged: false });
 });
@@ -303,6 +311,7 @@ async function handleSocketConnection(socket: WebSocket, headers: Record<string,
   }
 
   let joinedProjectId: string | undefined;
+  let joinedProjectUid: string | undefined;
   let joinedAccess: AccessContext | undefined;
 
   socket.on('message', async (raw) => {
@@ -311,6 +320,7 @@ async function handleSocketConnection(socket: WebSocket, headers: Record<string,
       if (message.type === 'join') {
         joinedProjectId = message.projectId;
         joinedAccess = await authorizeProjectAccess(message.projectId, auth, true);
+        joinedProjectUid = await ensureProjectUid(message.projectId);
         const state = getProjectState(message.projectId);
         state.sockets.add(socket);
         state.awareness.set(socket, {
@@ -319,36 +329,29 @@ async function handleSocketConnection(socket: WebSocket, headers: Record<string,
           clientId: message.clientId,
           name: joinedAccess.actor.displayName,
         });
-        send(socket, {
-          type: 'asset-manifest',
-          projectId: message.projectId,
-          manifest: await loadManifest(message.projectId),
-        });
-        send(socket, {
-          type: 'doc-list',
-          projectId: message.projectId,
-          files: await loadDocRegistry(message.projectId),
-        });
-        await insertAuditEvent(message.projectId, joinedAccess.actor.id, 'session.joined', undefined, {
-          clientId: message.clientId,
-        });
+        send(socket, { type: 'asset-manifest', projectId: message.projectId, manifest: await loadManifest(message.projectId) });
+        send(socket, { type: 'doc-list', projectId: message.projectId, projectUid: joinedProjectUid, files: await listDocDescriptors(message.projectId) });
+        await insertAuditEvent(message.projectId, joinedAccess.actor.id, 'session.joined', undefined, { clientId: message.clientId });
         broadcastPresence(message.projectId);
         return;
       }
 
-      if (!joinedProjectId || !joinedAccess) {
+      if (!joinedProjectId || !joinedAccess || !joinedProjectUid) {
         send(socket, { type: 'error', message: 'join before sending other messages' });
         return;
       }
 
       if (message.type === 'open') {
         const doc = await loadDoc(message.projectId, message.filePath);
-        const update = Y.encodeStateAsUpdate(doc);
+        const descriptor = await ensureDocDescriptor(message.projectId, message.filePath, doc);
         send(socket, {
           type: 'snapshot',
           projectId: message.projectId,
+          projectUid: joinedProjectUid,
           filePath: message.filePath,
-          update: Buffer.from(update).toString('base64'),
+          revision: descriptor.revision,
+          contentHash: descriptor.contentHash,
+          update: Buffer.from(Y.encodeStateAsUpdate(doc)).toString('base64'),
         });
         return;
       }
@@ -357,16 +360,26 @@ async function handleSocketConnection(socket: WebSocket, headers: Record<string,
         const doc = await loadDoc(message.projectId, message.filePath);
         const update = Buffer.from(message.update, 'base64');
         Y.applyUpdate(doc, update, socket);
-        await persistDoc(message.projectId, message.filePath, doc);
-        broadcast(message.projectId, {
+        const descriptor = await persistDoc(message.projectId, message.filePath, doc);
+        const updateMessage: ServerMessage = {
           type: 'update',
           projectId: message.projectId,
+          projectUid: joinedProjectUid,
           filePath: message.filePath,
+          revision: descriptor.revision,
+          contentHash: descriptor.contentHash,
           update: message.update,
-        }, socket);
-        await insertAuditEvent(message.projectId, joinedAccess.actor.id, 'doc.updated', message.filePath, {
-          bytes: update.byteLength,
+        };
+        broadcast(message.projectId, updateMessage, socket);
+        send(socket, {
+          type: 'doc-meta',
+          projectId: message.projectId,
+          projectUid: joinedProjectUid,
+          filePath: message.filePath,
+          revision: descriptor.revision,
+          contentHash: descriptor.contentHash,
         });
+        await insertAuditEvent(message.projectId, joinedAccess.actor.id, 'doc.updated', message.filePath, { bytes: update.byteLength, revision: descriptor.revision });
         return;
       }
 
@@ -456,12 +469,7 @@ async function authenticateBearerToken(token: string): Promise<AuthContext> {
     throw new Error('invalid bearer token');
   }
   await authStore.touchTokenUse(tokenHash, now());
-  return {
-    actor: record.actor,
-    viaToken: true,
-    tokenProjectId: record.projectId,
-    tokenRole: record.role,
-  };
+  return { actor: record.actor, viaToken: true, tokenProjectId: record.projectId, tokenRole: record.role };
 }
 
 async function authorizeProjectAccess(projectId: string, auth: AuthContext, createIfMissing: boolean): Promise<AccessContext> {
@@ -474,6 +482,7 @@ async function authorizeProjectAccess(projectId: string, auth: AuthContext, crea
     await authStore.upsertMembership(projectId, auth.actor.id, 'owner', now());
     await insertAuditEvent(projectId, auth.actor.id, 'project.created', undefined, {});
   }
+  await ensureProjectUid(projectId);
 
   if (authMode === 'none') {
     return { actor: auth.actor, role: (await authStore.membershipRole(projectId, auth.actor.id)) ?? 'owner' };
@@ -500,12 +509,7 @@ async function insertAuditEvent(projectId: string | null, actorId: number | null
 function getProjectState(projectId: string): ProjectState {
   let state = projects.get(projectId);
   if (!state) {
-    state = {
-      docs: new Map(),
-      docFiles: new Set(),
-      sockets: new Set(),
-      awareness: new Map(),
-    };
+    state = { docs: new Map(), docRegistry: new Map(), sockets: new Set(), awareness: new Map() };
     projects.set(projectId, state);
   }
   return state;
@@ -514,14 +518,13 @@ function getProjectState(projectId: string): ProjectState {
 async function loadDoc(projectId: string, filePath: string): Promise<Y.Doc> {
   const normalizedPath = normalizeDocPath(filePath);
   const state = getProjectState(projectId);
-  await rememberDocFile(projectId, normalizedPath);
   const cached = state.docs.get(normalizedPath);
   if (cached) {
     return cached;
   }
 
   const doc = new Y.Doc();
-  const absolutePath = path.join(projectDir(projectId), 'docs', `${encodeURIComponent(normalizedPath)}.bin`);
+  const absolutePath = docStatePath(projectId, normalizedPath);
   try {
     const update = await fs.readFile(absolutePath);
     Y.applyUpdate(doc, update);
@@ -531,14 +534,16 @@ async function loadDoc(projectId: string, filePath: string): Promise<Y.Doc> {
     }
   }
   state.docs.set(normalizedPath, doc);
+  await ensureDocDescriptor(projectId, normalizedPath, doc);
   return doc;
 }
 
-async function persistDoc(projectId: string, filePath: string, doc: Y.Doc): Promise<void> {
+async function persistDoc(projectId: string, filePath: string, doc: Y.Doc): Promise<DocVersion> {
   const normalizedPath = normalizeDocPath(filePath);
-  const absolutePath = path.join(projectDir(projectId), 'docs', `${encodeURIComponent(normalizedPath)}.bin`);
+  const absolutePath = docStatePath(projectId, normalizedPath);
   await fs.mkdir(path.dirname(absolutePath), { recursive: true });
   await fs.writeFile(absolutePath, Buffer.from(Y.encodeStateAsUpdate(doc)));
+  return bumpDocDescriptor(projectId, normalizedPath, doc);
 }
 
 function send(socket: WebSocket, message: ServerMessage): void {
@@ -556,11 +561,7 @@ function broadcast(projectId: string, message: ServerMessage, except?: WebSocket
 }
 
 function broadcastPresence(projectId: string): void {
-  const clients = Array.from(getProjectState(projectId).awareness.values()).map((presence) => ({
-    clientId: presence.clientId,
-    name: presence.name,
-    filePath: presence.filePath,
-  }));
+  const clients = Array.from(getProjectState(projectId).awareness.values()).map((presence) => ({ clientId: presence.clientId, name: presence.name, filePath: presence.filePath }));
   broadcast(projectId, { type: 'presence', projectId, clients });
 }
 
@@ -568,17 +569,46 @@ function broadcastAssetManifest(projectId: string, manifest: AssetManifest): voi
   broadcast(projectId, { type: 'asset-manifest', projectId, manifest });
 }
 
-function broadcastDocList(projectId: string): void {
-  const state = getProjectState(projectId);
-  broadcast(projectId, { type: 'doc-list', projectId, files: [...state.docFiles].sort() });
+async function broadcastDocList(projectId: string): Promise<void> {
+  broadcast(projectId, { type: 'doc-list', projectId, projectUid: await ensureProjectUid(projectId), files: await listDocDescriptors(projectId) });
 }
 
 function projectDir(projectId: string): string {
   return path.join(dataRoot, encodeURIComponent(projectId));
 }
 
+function projectMetaPath(projectId: string): string {
+  return path.join(projectDir(projectId), 'project.json');
+}
+
 function manifestPath(projectId: string): string {
   return path.join(projectDir(projectId), 'asset-manifest.json');
+}
+
+function docRegistryPath(projectId: string): string {
+  return path.join(projectDir(projectId), 'doc-registry.json');
+}
+
+function docStatePath(projectId: string, filePath: string): string {
+  return path.join(projectDir(projectId), 'docs', `${encodeURIComponent(filePath)}.bin`);
+}
+
+async function ensureProjectUid(projectId: string): Promise<string> {
+  try {
+    const raw = await fs.readFile(projectMetaPath(projectId), 'utf8');
+    const parsed = JSON.parse(raw) as { uid?: string };
+    if (parsed.uid) {
+      return parsed.uid;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error;
+    }
+  }
+  const uid = crypto.randomUUID();
+  await fs.mkdir(projectDir(projectId), { recursive: true });
+  await fs.writeFile(projectMetaPath(projectId), JSON.stringify({ uid }, null, 2));
+  return uid;
 }
 
 async function loadManifest(projectId: string): Promise<AssetManifest> {
@@ -598,38 +628,59 @@ async function saveManifest(projectId: string, manifest: AssetManifest): Promise
   await fs.writeFile(manifestPath(projectId), JSON.stringify(manifest, null, 2));
 }
 
-function docRegistryPath(projectId: string): string {
-  return path.join(projectDir(projectId), 'doc-files.json');
-}
-
-async function loadDocRegistry(projectId: string): Promise<string[]> {
+async function loadDocRegistry(projectId: string): Promise<DocRegistry> {
   const state = getProjectState(projectId);
-  if (state.docFiles.size > 0) {
-    return [...state.docFiles].sort();
+  if (state.docRegistry.size > 0) {
+    return Object.fromEntries(state.docRegistry.entries());
   }
   try {
     const raw = await fs.readFile(docRegistryPath(projectId), 'utf8');
-    const files = JSON.parse(raw) as string[];
-    state.docFiles = new Set(files.map(normalizeDocPath));
+    const parsed = JSON.parse(raw) as DocRegistry;
+    state.docRegistry = new Map(Object.entries(parsed));
+    return parsed;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw error;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return {};
     }
+    throw error;
   }
-  return [...state.docFiles].sort();
 }
 
-async function rememberDocFile(projectId: string, filePath: string): Promise<void> {
-  const normalizedPath = normalizeDocPath(filePath);
+async function saveDocRegistry(projectId: string): Promise<void> {
   const state = getProjectState(projectId);
-  await loadDocRegistry(projectId);
-  const before = state.docFiles.size;
-  state.docFiles.add(normalizedPath);
-  if (state.docFiles.size !== before) {
-    await fs.mkdir(projectDir(projectId), { recursive: true });
-    await fs.writeFile(docRegistryPath(projectId), JSON.stringify([...state.docFiles].sort(), null, 2));
-    broadcastDocList(projectId);
+  await fs.mkdir(projectDir(projectId), { recursive: true });
+  await fs.writeFile(docRegistryPath(projectId), JSON.stringify(Object.fromEntries([...state.docRegistry.entries()].sort(([a], [b]) => a.localeCompare(b))), null, 2));
+}
+
+async function ensureDocDescriptor(projectId: string, filePath: string, doc: Y.Doc): Promise<DocVersion> {
+  const normalizedPath = normalizeDocPath(filePath);
+  const registry = await loadDocRegistry(projectId);
+  const existing = registry[normalizedPath];
+  if (existing) {
+    return existing;
   }
+  const descriptor = { revision: 0, contentHash: sha256(doc.getText('content').toString()) };
+  getProjectState(projectId).docRegistry.set(normalizedPath, descriptor);
+  await saveDocRegistry(projectId);
+  await broadcastDocList(projectId);
+  return descriptor;
+}
+
+async function bumpDocDescriptor(projectId: string, filePath: string, doc: Y.Doc): Promise<DocVersion> {
+  const normalizedPath = normalizeDocPath(filePath);
+  const existing = await ensureDocDescriptor(projectId, normalizedPath, doc);
+  const descriptor = { revision: existing.revision + 1, contentHash: sha256(doc.getText('content').toString()) };
+  getProjectState(projectId).docRegistry.set(normalizedPath, descriptor);
+  await saveDocRegistry(projectId);
+  await broadcastDocList(projectId);
+  return descriptor;
+}
+
+async function listDocDescriptors(projectId: string): Promise<DocDescriptor[]> {
+  const registry = await loadDocRegistry(projectId);
+  return Object.entries(registry)
+    .map(([filePath, descriptor]) => ({ filePath, revision: descriptor.revision, contentHash: descriptor.contentHash }))
+    .sort((a, b) => a.filePath.localeCompare(b.filePath));
 }
 
 function normalizeDocPath(filePath: string): string {

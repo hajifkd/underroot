@@ -213,6 +213,9 @@ Implemented:
 
 - real-time CRDT sync for TeX-related text files
 - late-join file materialization from the server
+- per-local-copy shadow state for external file merge safety
+- 3-way merge for external disk edits when the shadow copy is a valid ancestor
+- `.bak` backup plus user choice when external edits cannot be merged automatically
 - project scoping through `underroot.json`
 - append-only binary versioning
 - trusted-header auth for reverse proxy deployments
