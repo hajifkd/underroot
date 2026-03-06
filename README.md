@@ -1,21 +1,22 @@
 # underroot
 
-`underroot` is a minimal collaborative TeX editing stack for VSCode.
+`underroot` is a collaborative TeX editing stack for VSCode.
 
-It keeps text files in CRDT-backed real-time sync and treats binary files as append-only versioned assets. TeX compilation stays local on each client, so the project remains a normal workspace that still works with Copilot and existing LaTeX tooling.
+It keeps text files in CRDT-backed real-time sync, treats binary files as append-only versioned assets, and keeps TeX compilation local on each client so the project remains a normal workspace for Copilot and existing LaTeX tooling.
 
 ## Architecture
 
-- `packages/server`: WebSocket + HTTP server
-  - text collaboration for project-scoped files
-  - binary asset versioning and distribution
-  - snapshot persistence under `.underroot-data/`
-  - doc registry so late joiners can materialize missing files
+- `packages/server`: collaboration server
+  - WebSocket sync for text files
+  - HTTP APIs for assets, members, and tokens
+  - audit log for project events
+  - pluggable auth metadata store: `sqlite` or `postgres`
 - `packages/vscode-extension`: VSCode extension
-  - reads `underroot.json` from the project root
-  - syncs only files under that project root
-  - watches binary assets and uploads new versions
-  - downloads newer text and binary files from the shared project
+  - project-scoped sync via `underroot.json`
+  - optional Basic or Bearer auth headers for reverse proxies and direct server auth
+- `nginx` in front of the server for production-style auth
+  - Basic auth today
+  - can be swapped for OIDC-aware forward auth later
 
 ## Project model
 
@@ -33,33 +34,74 @@ Example `underroot.json`:
 ```json
 {
   "projectId": "paper-1",
-  "serverUrl": "ws://localhost:3000/collab",
-  "binarySyncUrl": "http://localhost:3000",
+  "serverUrl": "ws://localhost:8080/collab",
+  "binarySyncUrl": "http://localhost:8080",
+  "authMode": "none",
   "textGlobs": ["**/*.tex", "**/*.bib", "**/*.sty", "**/*.cls", "**/*.csv"],
   "binaryGlobs": ["**/*.png", "**/*.jpg", "**/*.jpeg", "**/*.pdf", "**/*.zip"],
   "excludeGlobs": ["**/.git/**", "**/node_modules/**", "**/.DS_Store"]
 }
 ```
 
-You do not need to write that file by hand. Use `Underroot: Initialize Project` and the extension will generate it.
+Use `Underroot: Initialize Project` to generate it.
 
-## Binary asset model
+## Auth model
 
-Binary assets are not edited collaboratively. Instead, each upload creates a new immutable version.
+Underroot separates authentication from authorization.
 
-- no delete API
-- no in-place mutation API beyond creating the next version
-- clients always converge to the latest uploaded binary version
+Authentication modes:
 
-This keeps the model simple while still allowing images, PDFs, and archives to be shared across collaborators.
+- `none`: local development only
+- `trusted-header`: trust the reverse proxy's `X-Forwarded-User` style headers
+- `bearer`: use server-issued project tokens directly
+- `hybrid`: accept either trusted headers or bearer tokens
 
-## Development
+Authorization model:
+
+- first authenticated actor to touch a new project becomes `owner`
+- owners can add project members by external identity
+- owners can mint bearer tokens for collaborators
+- all text and asset operations are project-scoped and audited
+
+The server persists:
+
+- `actors`
+- `projects`
+- `project_memberships`
+- `project_tokens`
+- `audit_events`
+
+## DB backends
+
+The auth metadata store is selected with `UNDERROOT_DB_BACKEND`.
+
+Supported today:
+
+- `sqlite`
+- `postgres`
+
+Environment variables:
+
+- `UNDERROOT_DB_BACKEND=sqlite|postgres`
+- `UNDERROOT_SQLITE_PATH=/path/to/underroot.db`
+- `UNDERROOT_POSTGRES_URL=postgres://...`
+
+The code is structured so a MySQL adapter can be added later without changing the server surface.
+
+## Local development
 
 Install dependencies:
 
 ```bash
 source "$HOME/.nvm/nvm.sh"
 npm install
+```
+
+Type-check:
+
+```bash
+source "$HOME/.nvm/nvm.sh"
+npm run check
 ```
 
 Build everything:
@@ -69,30 +111,93 @@ source "$HOME/.nvm/nvm.sh"
 npm run build
 ```
 
-Run the server:
+Run the server directly:
 
 ```bash
 source "$HOME/.nvm/nvm.sh"
-npm run start -w @underroot/server
+UNDERROOT_AUTH_MODE=none npm run start -w @underroot/server
 ```
 
-The server listens on `http://localhost:3000` and exposes:
+## Docker + nginx
 
-- `ws://localhost:3000/collab`
-- `GET /api/projects/:projectId/docs`
-- `GET /api/projects/:projectId/docs/content?path=...`
-- `GET /api/projects/:projectId/assets/manifest`
-- `POST /api/projects/:projectId/assets?path=...`
-- `GET /api/projects/:projectId/assets/content?path=...`
+Development deployment uses SQLite and nginx Basic auth.
+
+1. Create Basic auth credentials:
+
+```bash
+htpasswd -nbB alice correct-horse-battery-staple > deploy/nginx/.htpasswd
+```
+
+2. Start the stack:
+
+```bash
+docker compose up --build
+```
+
+3. Point VSCode at nginx:
+
+- `serverUrl`: `ws://localhost:8080/collab`
+- `binarySyncUrl`: `http://localhost:8080`
+
+4. In VSCode run:
+
+- `Underroot: Set Basic Credentials`
+
+This stores the password in VSCode Secret Storage and sends `Authorization: Basic ...` on HTTP and WebSocket requests. nginx authenticates the request and forwards `X-Forwarded-User` to the server.
+
+## Project membership APIs
+
+After a project owner connects, they can authorize collaborators.
+
+Add a collaborator for trusted-header auth:
+
+```bash
+curl -u alice:correct-horse-battery-staple \
+  -X POST http://localhost:8080/api/projects/paper-1/members \
+  -H 'content-type: application/json' \
+  -d '{"authSource":"trusted-header","externalId":"bob","displayName":"bob","role":"editor"}'
+```
+
+Mint a bearer token for a collaborator:
+
+```bash
+curl -u alice:correct-horse-battery-staple \
+  -X POST http://localhost:8080/api/projects/paper-1/tokens \
+  -H 'content-type: application/json' \
+  -d '{"label":"carol-laptop","displayName":"carol","role":"editor","expiresInDays":30}'
+```
+
+Inspect the current actor and role:
+
+```bash
+curl -u alice:correct-horse-battery-staple \
+  http://localhost:8080/api/projects/paper-1/me
+```
 
 ## VSCode extension
 
-Build the extension:
+Development host:
 
 ```bash
 source "$HOME/.nvm/nvm.sh"
 npm run build -w underroot-vscode
 ```
+
+Commands:
+
+- `Underroot: Initialize Project`
+- `Underroot: Set Basic Credentials`
+- `Underroot: Set Access Token`
+- `Underroot: Clear Stored Auth`
+- `Underroot: Connect to Session`
+- `Underroot: Disconnect`
+
+Settings:
+
+- `underroot.serverUrl`
+- `underroot.binarySyncUrl`
+- `underroot.authMode`
+- `underroot.authUsername`
 
 Package the extension as a `.vsix`:
 
@@ -101,26 +206,11 @@ source "$HOME/.nvm/nvm.sh"
 npm run package:vsix
 ```
 
-This writes [underroot-0.1.0.vsix](/home/hfukuda/git/underroot/underroot-0.1.0.vsix) at the repository root.
-
-Install the packaged extension into a normal VSCode instance:
+Install it into a normal VSCode instance:
 
 ```bash
 code --install-extension underroot-0.1.0.vsix
 ```
-
-Then open the repository root in VSCode and run `Run Underroot Extension`.
-
-Commands:
-
-- `Underroot: Initialize Project`
-- `Underroot: Connect to Session`
-- `Underroot: Disconnect`
-
-Fallback settings still exist for local development:
-
-- `underroot.serverUrl`
-- `underroot.binarySyncUrl`
 
 ## Current scope
 
@@ -130,13 +220,16 @@ Implemented:
 - late-join file materialization from the server
 - project scoping through `underroot.json`
 - append-only binary versioning
-- binary upload/download from the VSCode client
-- local persistence on the server
+- trusted-header auth for reverse proxy deployments
+- server-issued bearer tokens
+- persisted actors, memberships, and audit events
+- SQLite and Postgres metadata backends
+- Docker + nginx development deployment
 
 Not implemented yet:
 
-- authentication
-- conflict UX for simultaneous binary uploads
-- editor decorations for remote cursors
-- project discovery and invitations
-- history browser / time travel
+- OIDC direct integration
+- remote cursor decorations
+- delete and rename synchronization
+- token revocation UI
+- detailed audit log viewer

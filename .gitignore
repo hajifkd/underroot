@@ -5,3 +5,4 @@ packages/*/dist/
 *.vsix
 test_sync/
 test_sync*/
+deploy/nginx/.htpasswd

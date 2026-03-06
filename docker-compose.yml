@@ -1,0 +1,25 @@
+services:
+  underroot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      PORT: 3000
+      UNDERROOT_AUTH_MODE: trusted-header
+      UNDERROOT_DB_BACKEND: sqlite
+      UNDERROOT_SQLITE_PATH: /app/.underroot-data/underroot.db
+      UNDERROOT_AUTO_CREATE_PROJECTS: "true"
+    volumes:
+      - ./.underroot-data:/app/.underroot-data
+    expose:
+      - "3000"
+
+  nginx:
+    image: nginx:1.27-alpine
+    depends_on:
+      - underroot
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./deploy/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/nginx/.htpasswd:/etc/nginx/.htpasswd:ro

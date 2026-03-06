@@ -1,0 +1,7 @@
+.git
+node_modules
+packages/*/dist
+.underroot-data
+test_sync
+test_sync2
+*.vsix
