@@ -94,6 +94,21 @@ source "$HOME/.nvm/nvm.sh"
 npm run build -w underroot-vscode
 ```
 
+Package the extension as a `.vsix`:
+
+```bash
+source "$HOME/.nvm/nvm.sh"
+npm run package:vsix
+```
+
+This writes [underroot-0.1.0.vsix](/home/hfukuda/git/underroot/underroot-0.1.0.vsix) at the repository root.
+
+Install the packaged extension into a normal VSCode instance:
+
+```bash
+code --install-extension underroot-0.1.0.vsix
+```
+
 Then open the repository root in VSCode and run `Run Underroot Extension`.
 
 Commands:

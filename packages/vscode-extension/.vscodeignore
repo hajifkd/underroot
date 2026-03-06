@@ -1,0 +1,7 @@
+src/**
+tsconfig.json
+.vscodeignore
+**/*.tsbuildinfo
+!dist/**
+!package.json
+!README.md

@@ -3,11 +3,19 @@
   "displayName": "Underroot",
   "version": "0.1.0",
   "publisher": "underroot",
-  "private": true,
+  "description": "Minimal CRDT-backed collaborative TeX editing for VSCode.",
+  "license": "MIT",
   "engines": {
     "vscode": "^1.97.0"
   },
   "categories": ["Other"],
+  "keywords": ["latex", "tex", "collaboration", "crdt", "yjs"],
+  "files": [
+    "dist",
+    "package.json",
+    "README.md",
+    "LICENSE"
+  ],
   "activationEvents": [
     "onCommand:underroot.initializeProject",
     "onCommand:underroot.connect",
@@ -55,14 +63,17 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "check": "tsc --noEmit -p tsconfig.json"
+    "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node18 --external:vscode --outfile=dist/extension.js",
+    "check": "tsc --noEmit -p tsconfig.json",
+    "package:vsix": "./scripts/package-vsix.sh"
   },
   "dependencies": {
     "yjs": "^13.6.24",
     "ws": "^8.18.1"
   },
   "devDependencies": {
+    "@vscode/vsce": "^3.6.2",
+    "esbuild": "^0.25.1",
     "@types/node": "^22.13.10",
     "@types/vscode": "^1.97.0",
     "@types/ws": "^8.5.14",
