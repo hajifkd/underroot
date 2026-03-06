@@ -18,6 +18,9 @@
   ],
   "activationEvents": [
     "onCommand:underroot.initializeProject",
+    "onCommand:underroot.setBasicCredentials",
+    "onCommand:underroot.setAccessToken",
+    "onCommand:underroot.clearStoredAuth",
     "onCommand:underroot.connect",
     "onCommand:underroot.disconnect",
     "onStartupFinished"
@@ -28,6 +31,18 @@
       {
         "command": "underroot.initializeProject",
         "title": "Underroot: Initialize Project"
+      },
+      {
+        "command": "underroot.setBasicCredentials",
+        "title": "Underroot: Set Basic Credentials"
+      },
+      {
+        "command": "underroot.setAccessToken",
+        "title": "Underroot: Set Access Token"
+      },
+      {
+        "command": "underroot.clearStoredAuth",
+        "title": "Underroot: Clear Stored Auth"
       },
       {
         "command": "underroot.connect",
@@ -45,6 +60,17 @@
           "type": "string",
           "default": "ws://localhost:3000/collab",
           "description": "Collaboration server WebSocket URL"
+        },
+        "underroot.authMode": {
+          "type": "string",
+          "enum": ["none", "basic", "bearer"],
+          "default": "none",
+          "description": "How the extension authenticates against the server or reverse proxy"
+        },
+        "underroot.authUsername": {
+          "type": "string",
+          "default": "",
+          "description": "Username for basic auth when underroot.authMode is basic"
         },
         "underroot.binarySyncUrl": {
           "type": "string",
